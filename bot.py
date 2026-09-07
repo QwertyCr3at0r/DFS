@@ -32,6 +32,12 @@ def run_deobf(raw_code: bytes) -> dict:
         err  = result.stderr.decode("utf-8", errors="replace")
         full = (out or err).strip()
 
+        if not full:
+            return {"status": "error", "detail": "Lua не вернул вывод. Проверь путь Promethus/init.lua"}
+
+        if result.returncode != 0 and not out.strip():
+            return {"status": "error", "detail": err[:500] or "неизвестная ошибка Lua"}
+
         if "[unsupported]" in full:
             obf = ""
             for line in full.splitlines():
@@ -86,7 +92,6 @@ def run_deobf(raw_code: bytes) -> dict:
 # ─────────────────────────────────────────────
 
 async def send_as_file(channel, content: str, filename: str):
-    """Отправляет строку как .lua файл."""
     await channel.send(
         file=discord.File(
             io.BytesIO(content.encode("utf-8")),
@@ -104,33 +109,25 @@ def embed_result(res: dict, source_name: str, file_size: int) -> discord.Embed:
     cfg_stats   = res.get("cfg_stats", "")
     protections = res.get("protections", [])
 
-    embed = discord.Embed(
-        title="🔍 Анализ завершён",
-        color=0x5865F2,  # discord blurple
-    )
+    embed = discord.Embed(title="🔍 Анализ завершён", color=0x5865F2)
 
-    embed.add_field(
-        name="Обфускатор",
-        value=f"`{detected}`",
-        inline=True,
-    )
-    embed.add_field(
-        name="Файл",
-        value=f"`{source_name}` · {file_size:,} байт",
-        inline=True,
-    )
+    embed.add_field(name="Обфускатор", value=f"`{detected}`", inline=True)
+    embed.add_field(name="Файл", value=f"`{source_name}` · {file_size:,} байт", inline=True)
 
     if cfg_stats:
         embed.add_field(name="CFG", value=f"```{cfg_stats}```", inline=False)
 
     if protections:
-        shield = "\n".join(f"• {p}" for p in protections)
-        embed.add_field(name="🛡️ Защиты", value=shield, inline=False)
+        embed.add_field(
+            name="🛡️ Защиты",
+            value="\n".join(f"• {p}" for p in protections),
+            inline=False,
+        )
     else:
         embed.add_field(name="🛡️ Защиты", value="не обнаружены", inline=False)
 
-    sections  = res.get("sections", {})
     parts = []
+    sections = res.get("sections", {})
     if sections.get("ОЧИЩЕННЫЙ КОД (DCE)"):
         parts.append("📄 очищенный код")
     if sections.get("ХУК ДЛЯ ДИНАМИЧЕСКОГО ДАМПА (вставить в среду эксплойта)"):
@@ -165,7 +162,6 @@ async def on_message(message: discord.Message):
     raw_code: bytes | None = None
     source_name = "input.lua"
 
-    # Вложение
     if message.attachments:
         for att in message.attachments:
             if att.filename.endswith((".lua", ".txt")):
@@ -173,7 +169,6 @@ async def on_message(message: discord.Message):
                 source_name = att.filename
                 break
 
-    # Raw URL
     if raw_code is None:
         url = message.content[2:].strip()
         if url.startswith("http"):
@@ -185,40 +180,37 @@ async def on_message(message: discord.Message):
                         raw_code = await r.read()
                     else:
                         await message.reply(
-                            embed=embed_error(
-                                "❌ Ошибка загрузки",
-                                f"HTTP {r.status} при запросе к `{url}`",
-                            )
+                            embed=embed_error("❌ Ошибка загрузки", f"HTTP {r.status}")
                         )
                         return
 
     if raw_code is None:
         await message.reply(
             embed=embed_error(
-                "❓ Нет входных данных",
-                "Кинь `.lua` / `.txt` файл или raw ссылку после `.l`",
+                "❓ Нет данных",
+                "Кинь `.lua` файл или raw ссылку после `.l`",
                 color=0xFEE75C,
             )
         )
         return
 
     if len(raw_code) > 200_000:
-        await message.reply(
-            embed=embed_error("❌ Файл слишком большой", "Максимум 200 КБ.")
-        )
+        await message.reply(embed=embed_error("❌ Файл слишком большой", "Максимум 200 КБ."))
         return
 
-    # Анализ
-    async with message.channel.typing():
-        res = run_deobf(raw_code)
+    try:
+        async with message.channel.typing():
+            res = run_deobf(raw_code)
+    except Exception as e:
+        await message.reply(embed=embed_error("💥 Ошибка пайплайна", f"```{e}```"))
+        return
 
-    # Не поддерживается
     if res["status"] == "unsupported":
         obf = res.get("obf", "неизвестен")
         known_list = "\n".join(f"• {x}" for x in KNOWN)
         await message.reply(
             embed=embed_error(
-                "⏳ Обфускатор не поддерживается",
+                "⏳ Не поддерживается",
                 f"Детектировано: `{obf}`\n\n**Поддерживаются:**\n{known_list}",
                 color=0xFEE75C,
             )
@@ -226,35 +218,28 @@ async def on_message(message: discord.Message):
         return
 
     if res["status"] == "timeout":
-        await message.reply(
-            embed=embed_error("⏱️ Таймаут", "Анализ завис — больше 30 секунд.")
-        )
+        await message.reply(embed=embed_error("⏱️ Таймаут", "Анализ завис — больше 30 секунд."))
         return
 
-    # Успех — главный embed
-    await message.reply(embed=embed_result(res, source_name, len(raw_code)))
+    if res["status"] == "error":
+        await message.reply(embed=embed_error("💥 Ошибка Lua", f"```{res.get('detail', '')}```"))
+        return
+
+    try:
+        await message.reply(embed=embed_result(res, source_name, len(raw_code)))
+    except Exception as e:
+        await message.reply(embed=embed_error("💥 Ошибка embed", f"```{e}```"))
+        return
 
     sections = res.get("sections", {})
 
-    # Очищенный код
     cleaned = sections.get("ОЧИЩЕННЫЙ КОД (DCE)", "")
     if cleaned:
-        await send_as_file(
-            message.channel,
-            cleaned,
-            f"deobf_{source_name}",
-        )
+        await send_as_file(message.channel, cleaned, f"deobf_{source_name}")
 
-    # Хук для эксплойта
-    hook = sections.get(
-        "ХУК ДЛЯ ДИНАМИЧЕСКОГО ДАМПА (вставить в среду эксплойта)", ""
-    )
+    hook = sections.get("ХУК ДЛЯ ДИНАМИЧЕСКОГО ДАМПА (вставить в среду эксплойта)", "")
     if hook:
-        await send_as_file(
-            message.channel,
-            hook,
-            "hook_exploit.lua",
-        )
+        await send_as_file(message.channel, hook, "hook_exploit.lua")
 
 
 client.run(os.environ["DISCORD_TOKEN"])
