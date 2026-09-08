@@ -10,30 +10,6 @@ client = discord.Client(intents=intents)
 
 KNOWN = ["WeAreDevs Obfuscator", "Luraph", "IronBrew2", "Prometheus", "Moonsec"]
 
-HOOK_CODE = """
-local _dumped = {}
-local _dump_log = {}
-local _orig_char = string.char
-string.char = function(...)
-    local result = _orig_char(...)
-    if #result > 2 and not _dumped[result] then
-        _dumped[result] = true
-        table.insert(_dump_log, {type="string.char", value=result})
-    end
-    return result
-end
-print("[layer4] Хуки установлены.")
-"""
-
-BYPASS_CODE = """
-local _orig_pcall = pcall
-pcall = function(f, ...)
-    local results = {_orig_pcall(f, ...)}
-    return table.unpack(results)
-end
-print("[layer5] Байпасы установлены.")
-"""
-
 def run_deobf(raw_code: bytes) -> dict:
     try:
         src = raw_code.decode("utf-8", errors="replace")
@@ -54,10 +30,10 @@ def run_deobf(raw_code: bytes) -> dict:
 
         # DCE
         lua.execute("local dce = require('layer2_dce'); _cleaned, _passes = dce.clean(_src)")
-        cleaned  = lua.globals()._cleaned
-        passes   = lua.globals()._passes
+        cleaned = lua.globals()._cleaned or src
 
         passes_list = []
+        passes = lua.globals()._passes
         if passes:
             for i in range(1, 20):
                 try:
@@ -65,7 +41,7 @@ def run_deobf(raw_code: bytes) -> dict:
                     if v: passes_list.append(str(v))
                 except: break
 
-        # Защиты — статический анализ через Python
+        # Защиты
         protections = []
         checks = [
             ("getrawmetatable", "Hook detection"),
@@ -79,14 +55,93 @@ def run_deobf(raw_code: bytes) -> dict:
             if pattern in src:
                 protections.append(name)
 
+        # Динамический дамп — запускаем скрипт в sandbox с хуками
+        dump_log = []
+        try:
+            lua_sandbox = LuaRuntime(unpack_returned_tuples=True)
+
+            # Устанавливаем хуки перед исполнением
+            lua_sandbox.execute("""
+                _dump_log = {}
+                _dumped   = {}
+
+                local _orig_char = string.char
+                string.char = function(...)
+                    local result = _orig_char(...)
+                    if #result > 2 and not _dumped[result] then
+                        local readable = true
+                        local args = {...}
+                        for _, b in ipairs(args) do
+                            if b < 32 and b ~= 9 and b ~= 10 then
+                                readable = false; break
+                            end
+                        end
+                        if readable then
+                            _dumped[result] = true
+                            table.insert(_dump_log, result)
+                        end
+                    end
+                    return result
+                end
+
+                local _orig_concat = table.concat
+                table.concat = function(t, sep, ...)
+                    local result = _orig_concat(t, sep, ...)
+                    if type(result) == "string" and #result > 3 and not _dumped[result] then
+                        local readable = true
+                        for i = 1, #result do
+                            local b = result:byte(i)
+                            if b < 32 and b ~= 9 and b ~= 10 then
+                                readable = false; break
+                            end
+                        end
+                        if readable then
+                            _dumped[result] = true
+                            table.insert(_dump_log, result)
+                        end
+                    end
+                    return result
+                end
+
+                -- Блокируем опасные функции
+                os.execute  = function() end
+                io.open     = function() end
+                io.write    = function() end
+                print       = function() end
+                require     = function() end
+                loadfile    = function() end
+                dofile      = function() end
+            """)
+
+            # Запускаем обфусцированный скрипт
+            try:
+                lua_sandbox.execute(src)
+            except Exception:
+                pass  # скрипт может крашнуться — нам важны перехваченные строки
+
+            # Собираем дамп
+            log = lua_sandbox.globals()._dump_log
+            if log:
+                for i in range(1, 10000):
+                    try:
+                        v = log[i]
+                        if v:
+                            s = str(v).strip()
+                            if s and len(s) > 2:
+                                dump_log.append(s)
+                    except:
+                        break
+
+        except Exception as e:
+            dump_log = [f"[sandbox error] {str(e)}"]
+
         return {
             "status":      "ok",
             "detected":    str(detected),
-            "confidence":  confidence,
-            "cleaned":     cleaned or src,
+            "cleaned":     cleaned,
             "passes":      passes_list,
             "protections": protections,
-            "hook":        BYPASS_CODE + "\n" + HOOK_CODE,
+            "dump":        dump_log,
         }
 
     except Exception as e:
@@ -169,15 +224,21 @@ async def on_message(message: discord.Message):
     if res.get("protections"):
         header += f"🛡️ Защиты: {', '.join(res['protections'])}\n"
 
+    dump = res.get("dump", [])
+    if dump:
+        header += f"🎯 Перехвачено строк: {len(dump)}\n"
+
     await message.reply(header)
 
+    # Дамп строк
+    if dump:
+        dump_text = "\n".join(f"[{i+1}] {s}" for i, s in enumerate(dump))
+        await send_file(message, dump_text, "dump_" + source_name, "🔑 Дамп перехваченных строк:")
+
+    # Очищенный код
     cleaned = res.get("cleaned", "")
     if cleaned:
         await send_file(message, cleaned, "deobf_" + source_name, "📄 Очищенный код (DCE):")
-
-    hook = res.get("hook", "")
-    if hook:
-        await send_file(message, hook, "hook_exploit.lua", "💉 Хук для среды эксплойта:")
 
 
 client.run(os.environ["DISCORD_TOKEN"])
