@@ -11,14 +11,6 @@ client = discord.Client(intents=intents)
 
 KNOWN = ["WeAreDevs Obfuscator", "Luraph", "IronBrew2", "Prometheus", "Moonsec"]
 
-ROUTER = {
-    "WeAreDevs Obfuscator": "Promethus/init.lua",
-    "Luraph":               "Promethus/init.lua",
-    "IronBrew2":            "Promethus/init.lua",
-    "Prometheus":           "Promethus/init.lua",
-    "Moonsec":              "Promethus/init.lua",
-}
-
 def run_deobf(raw_code: bytes) -> dict:
     with tempfile.NamedTemporaryFile(suffix=".lua", delete=False) as f:
         f.write(raw_code)
@@ -33,7 +25,14 @@ def run_deobf(raw_code: bytes) -> dict:
         )
         out  = result.stdout.decode("utf-8", errors="replace")
         err  = result.stderr.decode("utf-8", errors="replace")
+
+        if not out and not err:
+            return {"status": "error", "msg": "Lua вернул пустой вывод"}
+
         full = out if out else err
+
+        if result.returncode != 0 and not out:
+            return {"status": "error", "msg": f"Lua error:\n```\n{err[:1500]}\n```"}
 
         if "[unsupported]" in full:
             obf = ""
@@ -64,16 +63,31 @@ def run_deobf(raw_code: bytes) -> dict:
         protections = [l.strip()[2:] for l in full.splitlines() if l.strip().startswith("- ")]
         cfg_stats   = next((l.replace("[layer3]","").strip() for l in full.splitlines() if "[layer3]" in l and "Блоков:" in l), "")
 
+        if not sections and full.strip():
+            return {
+                "status":      "ok",
+                "detected":    detected or "неизвестен",
+                "sections":    {},
+                "raw":         full[:3000],
+                "protections": protections,
+                "cfg_stats":   cfg_stats,
+            }
+
         return {
             "status":      "ok",
             "detected":    detected,
             "sections":    sections,
             "protections": protections,
             "cfg_stats":   cfg_stats,
+            "raw":         full,
         }
 
     except subprocess.TimeoutExpired:
         return {"status": "timeout"}
+    except FileNotFoundError:
+        return {"status": "error", "msg": "lua5.4 не найден — добавь nixpacks.toml"}
+    except Exception as e:
+        return {"status": "error", "msg": str(e)}
     finally:
         os.unlink(tmp)
 
@@ -147,6 +161,10 @@ async def on_message(message: discord.Message):
         await message.reply("⏱️ Анализ завис — больше 30 секунд.")
         return
 
+    if res["status"] == "error":
+        await message.reply(f"⚠️ Ошибка:\n{res.get('msg', 'неизвестно')}")
+        return
+
     detected = res.get("detected", "неизвестен")
     header   = f"✅ **{detected}** задетектирован\n"
     if res.get("cfg_stats"):
@@ -157,10 +175,13 @@ async def on_message(message: discord.Message):
     await message.reply(header)
 
     sections = res.get("sections", {})
+    raw      = res.get("raw", "")
 
     cleaned = sections.get("ОЧИЩЕННЫЙ КОД (DCE)", "")
     if cleaned:
         await send_file(message, cleaned, "deobf_" + source_name, "📄 Очищенный код (DCE):")
+    elif raw:
+        await send_file(message, raw, "debug_" + source_name, "🔍 Сырой вывод (дебаг):")
 
     hook = sections.get("ХУК ДЛЯ ДИНАМИЧЕСКОГО ДАМПА (вставить в среду эксплойта)", "")
     if hook:
