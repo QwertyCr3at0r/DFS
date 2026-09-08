@@ -8,7 +8,7 @@ intents = discord.Intents.default()
 intents.message_content = True
 client = discord.Client(intents=intents)
 
-KNOWN = ["WeAreDevs Obfuscator", "Luraph", "IronBrew2", "Prometheus", "Moonsec"]
+KNOWN = ["Sorry, decomplier not finished, and its work only for 2 ppl"]
 
 def run_deobf(raw_code: bytes) -> dict:
     try:
@@ -163,7 +163,7 @@ async def send_file(message, content: str, filename: str, label: str = ""):
 
 @client.event
 async def on_ready():
-    print(f"Бот запущен: {client.user}")
+    print(f"bot started: {client.user}")
 
 
 @client.event
@@ -191,15 +191,15 @@ async def on_message(message: discord.Message):
                     if r.status == 200:
                         raw_code = await r.read()
                     else:
-                        await message.reply(f"Ошибка: HTTP {r.status}")
+                        await message.reply(f"error: HTTP {r.status}")
                         return
 
     if raw_code is None:
-        await message.reply("Кинь `.lua` файл или raw ссылку после `.l`")
+        await message.reply("send `.lua` or txt b4  `.l`")
         return
 
     if len(raw_code) > 200_000:
-        await message.reply("Файл больше 200kb — слишком большой.")
+        await message.reply("File biged 200 kb")
         return
 
     async with message.channel.typing():
@@ -207,18 +207,18 @@ async def on_message(message: discord.Message):
 
     if res["status"] == "unsupported":
         await message.reply(
-            f"❌ **Не поддерживается**, просим подождать.\n"
-            f"Обфускатор: `{res.get('obf', 'неизвестен')}`\n"
-            f"Поддерживаемые: {', '.join(KNOWN)}"
+            f"❌ **This obfuscator NOT finished or not added**, please wait sometimes.\n"
+            f"obfuscator: `{res.get('obf', 'неизвестен')}`\n"
+            f"supported: {', '.join(KNOWN)}"
         )
         return
 
     if res["status"] == "error":
-        await message.reply(f"⚠️ Ошибка:\n```\n{res.get('msg', 'неизвестно')[:1500]}\n```")
+        await message.reply(f"⚠️ Error:\n```\n{res.get('msg', 'неизвестно')[:1500]}\n```")
         return
 
-    detected = res.get("detected", "неизвестен")
-    header   = f"✅ **{detected}** задетектирован\n"
+    detected = res.get("detected", "bot not detect")
+    header   = f"✅ **{detected}** detected\n"
     if res.get("passes"):
         header += f"🔧 DCE: {', '.join(res['passes'])}\n"
     if res.get("protections"):
