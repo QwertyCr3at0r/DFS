@@ -1,9 +1,8 @@
 import discord
 import aiohttp
-import subprocess
-import tempfile
 import os
 import io
+from lupa import LuaRuntime
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -12,84 +11,68 @@ client = discord.Client(intents=intents)
 KNOWN = ["WeAreDevs Obfuscator", "Luraph", "IronBrew2", "Prometheus", "Moonsec"]
 
 def run_deobf(raw_code: bytes) -> dict:
-    with tempfile.NamedTemporaryFile(suffix=".lua", delete=False) as f:
-        f.write(raw_code)
-        tmp = f.name
-
     try:
-        result = subprocess.run(
-            ["lua5.4", "Promethus/init.lua", tmp],
-            capture_output=True,
-            timeout=30,
-            cwd=os.path.dirname(os.path.abspath(__file__)),
-        )
-        out  = result.stdout.decode("utf-8", errors="replace")
-        err  = result.stderr.decode("utf-8", errors="replace")
+        src = raw_code.decode("utf-8", errors="replace")
+        lua = LuaRuntime(unpack_returned_tuples=True)
 
-        if not out and not err:
-            return {"status": "error", "msg": "Lua вернул пустой вывод"}
+        # Загружаем модули
+        base = os.path.dirname(os.path.abspath(__file__))
+        lua.execute(f'package.path = "{base}/Promethus/?.lua;" .. package.path')
 
-        full = out if out else err
+        # Передаём исходник в Lua через глобальную переменную
+        lua.globals()._src = src
 
-        if result.returncode != 0 and not out:
-            return {"status": "error", "msg": f"Lua error:\n```\n{err[:1500]}\n```"}
+        # Запускаем детектор
+        lua.execute("local d = require('detector'); _detected, _confidence = d.detect(_src)")
+        detected   = lua.globals()._detected
+        confidence = lua.globals()._confidence
 
-        if "[unsupported]" in full:
-            obf = ""
-            for line in full.splitlines():
-                if "Обфускатор:" in line:
-                    obf = line.split("Обфускатор:")[1].strip()
-            return {"status": "unsupported", "obf": obf or "неизвестен"}
+        if not detected:
+            return {"status": "unsupported", "obf": "неизвестен"}
 
-        detected = None
-        for line in full.splitlines():
-            if "[detected]" in line:
-                detected = line.split("[detected]")[1].strip().split("(")[0].strip()
+        # Запускаем DCE
+        lua.execute("local dce = require('layer2_dce'); _cleaned, _passes = dce.clean(_src)")
+        cleaned = lua.globals()._cleaned
+        passes  = lua.globals()._passes
 
-        sections = {}
-        current  = None
-        lines    = []
-        for line in full.splitlines():
-            if line.startswith("=== ") and line.endswith(" ==="):
-                if current:
-                    sections[current] = "\n".join(lines).strip()
-                current = line.strip("= ")
-                lines   = []
-            elif line != "[result]" and current:
-                lines.append(line)
-        if current:
-            sections[current] = "\n".join(lines).strip()
+        passes_list = []
+        if passes:
+            for i in range(1, 20):
+                try:
+                    v = passes[i]
+                    if v: passes_list.append(str(v))
+                except: break
 
-        protections = [l.strip()[2:] for l in full.splitlines() if l.strip().startswith("- ")]
-        cfg_stats   = next((l.replace("[layer3]","").strip() for l in full.splitlines() if "[layer3]" in l and "Блоков:" in l), "")
+        # Запускаем поиск защит
+        lua.execute("local a = require('layer5_anti'); _protections = a.find_protections(_src)")
+        prot_raw = lua.globals()._protections
+        protections = []
+        if prot_raw:
+            for i in range(1, 20):
+                try:
+                    v = prot_raw[i]
+                    if v: protections.append(str(v))
+                except: break
 
-        if not sections and full.strip():
-            return {
-                "status":      "ok",
-                "detected":    detected or "неизвестен",
-                "sections":    {},
-                "raw":         full[:3000],
-                "protections": protections,
-                "cfg_stats":   cfg_stats,
-            }
+        # Генерируем хук
+        lua.execute("local l4 = require('layer4_dump'); _hook = l4.generate_hook_code()")
+        hook = lua.globals()._hook or ""
+
+        lua.execute("local l5 = require('layer5_anti'); _bypass = l5.generate_bypass_code()")
+        bypass = lua.globals()._bypass or ""
 
         return {
             "status":      "ok",
-            "detected":    detected,
-            "sections":    sections,
+            "detected":    str(detected),
+            "confidence":  confidence,
+            "cleaned":     cleaned or src,
+            "passes":      passes_list,
             "protections": protections,
-            "cfg_stats":   cfg_stats,
-            "raw":         full,
+            "hook":        bypass + hook,
         }
 
-    except subprocess.TimeoutExpired:
-        return {"status": "timeout"}
-    except FileNotFoundError:
-        return {"status": "error", "msg": "lua5.4 не найден — добавь nixpacks.toml"}
     except Exception as e:
         return {"status": "error", "msg": str(e)}
-    finally:
-        os.unlink(tmp)
 
 
 async def send_file(message, content: str, filename: str, label: str = ""):
@@ -157,33 +140,24 @@ async def on_message(message: discord.Message):
         )
         return
 
-    if res["status"] == "timeout":
-        await message.reply("⏱️ Анализ завис — больше 30 секунд.")
-        return
-
     if res["status"] == "error":
-        await message.reply(f"⚠️ Ошибка:\n{res.get('msg', 'неизвестно')}")
+        await message.reply(f"⚠️ Ошибка:\n```\n{res.get('msg', 'неизвестно')[:1500]}\n```")
         return
 
     detected = res.get("detected", "неизвестен")
     header   = f"✅ **{detected}** задетектирован\n"
-    if res.get("cfg_stats"):
-        header += f"📊 CFG: {res['cfg_stats']}\n"
+    if res.get("passes"):
+        header += f"🔧 DCE: {', '.join(res['passes'])}\n"
     if res.get("protections"):
         header += f"🛡️ Защиты: {', '.join(res['protections'])}\n"
 
     await message.reply(header)
 
-    sections = res.get("sections", {})
-    raw      = res.get("raw", "")
-
-    cleaned = sections.get("ОЧИЩЕННЫЙ КОД (DCE)", "")
+    cleaned = res.get("cleaned", "")
     if cleaned:
         await send_file(message, cleaned, "deobf_" + source_name, "📄 Очищенный код (DCE):")
-    elif raw:
-        await send_file(message, raw, "debug_" + source_name, "🔍 Сырой вывод (дебаг):")
 
-    hook = sections.get("ХУК ДЛЯ ДИНАМИЧЕСКОГО ДАМПА (вставить в среду эксплойта)", "")
+    hook = res.get("hook", "")
     if hook:
         await send_file(message, hook, "hook_exploit.lua", "💉 Хук для среды эксплойта:")
 
