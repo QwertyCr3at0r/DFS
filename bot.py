@@ -10,19 +10,41 @@ client = discord.Client(intents=intents)
 
 KNOWN = ["WeAreDevs Obfuscator", "Luraph", "IronBrew2", "Prometheus", "Moonsec"]
 
+HOOK_CODE = """
+local _dumped = {}
+local _dump_log = {}
+local _orig_char = string.char
+string.char = function(...)
+    local result = _orig_char(...)
+    if #result > 2 and not _dumped[result] then
+        _dumped[result] = true
+        table.insert(_dump_log, {type="string.char", value=result})
+    end
+    return result
+end
+print("[layer4] Хуки установлены.")
+"""
+
+BYPASS_CODE = """
+local _orig_pcall = pcall
+pcall = function(f, ...)
+    local results = {_orig_pcall(f, ...)}
+    return table.unpack(results)
+end
+print("[layer5] Байпасы установлены.")
+"""
+
 def run_deobf(raw_code: bytes) -> dict:
     try:
         src = raw_code.decode("utf-8", errors="replace")
         lua = LuaRuntime(unpack_returned_tuples=True)
 
-        # Загружаем модули
         base = os.path.dirname(os.path.abspath(__file__))
         lua.execute(f'package.path = "{base}/Promethus/?.lua;" .. package.path')
 
-        # Передаём исходник в Lua через глобальную переменную
         lua.globals()._src = src
 
-        # Запускаем детектор
+        # Детектор
         lua.execute("local d = require('detector'); _detected, _confidence = d.detect(_src)")
         detected   = lua.globals()._detected
         confidence = lua.globals()._confidence
@@ -30,10 +52,10 @@ def run_deobf(raw_code: bytes) -> dict:
         if not detected:
             return {"status": "unsupported", "obf": "неизвестен"}
 
-        # Запускаем DCE
+        # DCE
         lua.execute("local dce = require('layer2_dce'); _cleaned, _passes = dce.clean(_src)")
-        cleaned = lua.globals()._cleaned
-        passes  = lua.globals()._passes
+        cleaned  = lua.globals()._cleaned
+        passes   = lua.globals()._passes
 
         passes_list = []
         if passes:
@@ -43,23 +65,19 @@ def run_deobf(raw_code: bytes) -> dict:
                     if v: passes_list.append(str(v))
                 except: break
 
-        # Запускаем поиск защит
-        lua.execute("local a = require('layer5_anti'); _protections = a.find_protections(_src)")
-        prot_raw = lua.globals()._protections
+        # Защиты — статический анализ через Python
         protections = []
-        if prot_raw:
-            for i in range(1, 20):
-                try:
-                    v = prot_raw[i]
-                    if v: protections.append(str(v))
-                except: break
-
-        # Генерируем хук
-        lua.execute("local l4 = require('layer4_dump'); _hook = l4.generate_hook_code()")
-        hook = lua.globals()._hook or ""
-
-        lua.execute("local l5 = require('layer5_anti'); _bypass = l5.generate_bypass_code()")
-        bypass = lua.globals()._bypass or ""
+        checks = [
+            ("getrawmetatable", "Hook detection"),
+            ("string.dump",     "Bytecode verification"),
+            ("debug.getinfo",   "Stack inspection"),
+            ("os.clock",        "Timing check"),
+            ("while true do",   "Infinite loop trap"),
+            ("newproxy",        "Proxy detection"),
+        ]
+        for pattern, name in checks:
+            if pattern in src:
+                protections.append(name)
 
         return {
             "status":      "ok",
@@ -68,7 +86,7 @@ def run_deobf(raw_code: bytes) -> dict:
             "cleaned":     cleaned or src,
             "passes":      passes_list,
             "protections": protections,
-            "hook":        bypass + hook,
+            "hook":        BYPASS_CODE + "\n" + HOOK_CODE,
         }
 
     except Exception as e:
