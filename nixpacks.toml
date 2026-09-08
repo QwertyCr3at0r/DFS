@@ -1,2 +1,8 @@
 [phases.setup]
-nixPkgs = ["lua5_4"]
+nixPkgs = ["lua", "lua5_4-packages-luarocks"]
+
+[phases.build]
+cmds = ["pip install -r requirements.txt"]
+
+[start]
+cmd = "python bot.py"
