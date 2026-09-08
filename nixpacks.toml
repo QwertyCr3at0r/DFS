@@ -1,3 +1,2 @@
-# nixpacks.toml
 [phases.setup]
 nixPkgs = ["lua5_4"]
