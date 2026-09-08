@@ -1,5 +1,0 @@
-[phases.setup]
-aptPkgs = ["lua5.4"]
-
-[start]
-cmd = "python bot.py"
