@@ -2,157 +2,193 @@ import discord
 import aiohttp
 import os
 import io
-from lupa import LuaRuntime
+import re
 
 intents = discord.Intents.default()
 intents.message_content = True
 client = discord.Client(intents=intents)
 
-KNOWN = ["Sorry, decomplier not finished, and its work only for 2 ppl"]
+KNOWN    = ["WeAreDevs Obfuscator", "Luraph", "IronBrew2", "Prometheus", "Moonsec"]
+VERSION  = "2.0.0"
+PREFIX   = ".l"
+
+# ─── HOOK PAYLOADS ────────────────────────────────────────────────────────────
+
+BYPASS_CODE = """
+local _orig_pcall = pcall
+pcall = function(f, ...)
+    local results = {_orig_pcall(f, ...)}
+    return table.unpack(results)
+end
+"""
+
+HOOK_CODE = """
+local _dumped  = {}
+local _dump_log = {}
+local _orig_char = string.char
+string.char = function(...)
+    local result = _orig_char(...)
+    if #result > 2 and not _dumped[result] then
+        _dumped[result] = true
+        table.insert(_dump_log, { type = "string.char", value = result })
+    end
+    return result
+end
+"""
+
+# ─── DETECTOR ─────────────────────────────────────────────────────────────────
+
+def detect_obfuscator(src: str) -> tuple[str | None, int]:
+    scores = {}
+
+    wd = 0
+    if 'wearedevs.net'                      in src: wd += 3
+    if 'local S={'                           in src: wd += 1
+    if 'for y,Z in ipairs'                  in src: wd += 2
+    if 'while Z do' in src and 'if Z<' in src: wd += 2
+    if 'string.char' in src and 'math.floor' in src: wd += 1
+    if wd >= 3: scores["WeAreDevs Obfuscator"] = wd
+
+    pr = 0
+    if 'DECRYPT'                            in src: pr += 3
+    if 'STRINGS' in src and 'setmetatable' in src: pr += 2
+    if 'realStrings'                        in src: pr += 3
+    if 'state_45'                           in src: pr += 3
+    if 'state_8'                            in src: pr += 2
+    if 'prev_values'                        in src: pr += 2
+    if 'get_next_pseudo_random_byte'        in src: pr += 3
+    if 'param_mul'                          in src: pr += 2
+    if 'charmap' in src and 'DECRYPT' in src: pr += 2
+    if 'POS_REGISTER' in src or '__start_block' in src: pr += 2
+    if 'upvaluesTable' in src or 'allocUpval' in src: pr += 2
+    if pr >= 5: scores["Prometheus"] = pr
+
+    lp = 0
+    if 'Luraph'                             in src: lp += 3
+    if 'LPH'                               in src: lp += 2
+    if 'getfenv' in src and 'setfenv' in src: lp += 2
+    if lp >= 3: scores["Luraph"] = lp
+
+    ib = 0
+    if 'IronBrew'                          in src: ib += 3
+    if 'local stk' in src and 'local pc' in src: ib += 2
+    if 'ops[' in src and 'const[' in src:  ib += 2
+    if ib >= 3: scores["IronBrew2"] = ib
+
+    ms = 0
+    if 'Moonsec'                           in src: ms += 3
+    if 'bxor' in src and 'band' in src:    ms += 2
+    if ms >= 3: scores["Moonsec"] = ms
+
+    if not scores:
+        return None, 0
+
+    best = max(scores, key=lambda k: scores[k])
+    return best, scores[best]
+
+# ─── DEOBFUSCATOR ─────────────────────────────────────────────────────────────
 
 def run_deobf(raw_code: bytes) -> dict:
     try:
-        src = raw_code.decode("utf-8", errors="replace")
-        lua = LuaRuntime(unpack_returned_tuples=True)
-
-        base = os.path.dirname(os.path.abspath(__file__))
-        lua.execute(f'package.path = "{base}/Promethus/?.lua;" .. package.path')
-
-        lua.globals()._src = src
-
-        # Детектор
-        lua.execute("local d = require('detector'); _detected, _confidence = d.detect(_src)")
-        detected   = lua.globals()._detected
-        confidence = lua.globals()._confidence
+        src      = raw_code.decode("utf-8", errors="replace")
+        detected, confidence = detect_obfuscator(src)
 
         if not detected:
-            return {"status": "unsupported", "obf": "неизвестен"}
+            return {"status": "unsupported", "obf": "unknown"}
 
-        # DCE
-        lua.execute("local dce = require('layer2_dce'); _cleaned, _passes = dce.clean(_src)")
-        cleaned = lua.globals()._cleaned or src
+        cleaned = src
+        passes  = []
 
-        passes_list = []
-        passes = lua.globals()._passes
-        if passes:
-            for i in range(1, 20):
+        if detected == "Prometheus":
+            new = re.sub(
+                r'^do\s+local valid\s*=\s*[\'"][^\'"]+[\'"]\s*;.*?end\s*',
+                '', cleaned, flags=re.DOTALL
+            )
+            if new != cleaned:
+                passes.append("AntiTamper block removed")
+                cleaned = new
+
+            new = re.sub(
+                r'local sethook\s*=\s*debug.*?sethook\(\)\s*',
+                '', cleaned, flags=re.DOTALL
+            )
+            if new != cleaned:
+                passes.append("Anti-beautify hook removed")
+                cleaned = new
+
+            def simplify(m):
                 try:
-                    v = passes[i]
-                    if v: passes_list.append(str(v))
-                except: break
+                    a, op, b = int(m.group(1)), m.group(2), int(m.group(3))
+                    return str(a + b if op == '+' else a - b)
+                except:
+                    return m.group(0)
+            new = re.sub(r'(-?\d+)([+-])(-?\d+)', simplify, cleaned)
+            if new != cleaned:
+                passes.append("Math expressions simplified")
+                cleaned = new
 
-        # Защиты
-        protections = []
+            new = re.sub(r'if\s+false\s+then.*?end\s*\n?', '', cleaned, flags=re.DOTALL)
+            new = re.sub(r'do\s*end\s*\n?', '', new)
+            new = re.sub(r'\n{3,}', '\n\n', new)
+            if new != cleaned:
+                passes.append("Dead code removed")
+                cleaned = new
+
+        elif detected == "WeAreDevs Obfuscator":
+            def decode_dec(m):
+                try: return chr(int(m.group(1)))
+                except: return m.group(0)
+            new = re.sub(r'\\(\d{1,3})', decode_dec, cleaned)
+            if new != cleaned:
+                passes.append("Decimal escapes decoded")
+                cleaned = new
+
+            new = re.sub(
+                r'\b0x([0-9a-fA-F]+)\b',
+                lambda m: str(int(m.group(1), 16)), cleaned
+            )
+            if new != cleaned:
+                passes.append("Hex numbers decoded")
+                cleaned = new
+
+            new = re.sub(r'if\s+false\s+then.*?end\s*\n?', '', cleaned, flags=re.DOTALL)
+            if new != cleaned:
+                passes.append("Dead code removed")
+                cleaned = new
+
         checks = [
-            ("getrawmetatable", "Hook detection"),
-            ("string.dump",     "Bytecode verification"),
-            ("debug.getinfo",   "Stack inspection"),
-            ("os.clock",        "Timing check"),
-            ("while true do",   "Infinite loop trap"),
-            ("newproxy",        "Proxy detection"),
+            ("getrawmetatable",          "Hook detection via `getrawmetatable`"),
+            ("string.dump",              "Bytecode verification via `string.dump`"),
+            ("debug.getinfo",            "Stack inspection via `debug.getinfo`"),
+            ("debug.sethook",            "Anti-beautify via `debug.sethook`"),
+            ("os.clock",                 "Timing check via `os.clock`"),
+            ("while true do",            "Infinite loop crash trigger"),
+            ("newproxy",                 "Proxy object detection via `newproxy`"),
+            ("DECRYPT",                  "String encryption (Prometheus `EncryptStrings`)"),
         ]
-        for pattern, name in checks:
-            if pattern in src:
-                protections.append(name)
-
-        # Динамический дамп — запускаем скрипт в sandbox с хуками
-        dump_log = []
-        try:
-            lua_sandbox = LuaRuntime(unpack_returned_tuples=True)
-
-            # Устанавливаем хуки перед исполнением
-            lua_sandbox.execute("""
-                _dump_log = {}
-                _dumped   = {}
-
-                local _orig_char = string.char
-                string.char = function(...)
-                    local result = _orig_char(...)
-                    if #result > 2 and not _dumped[result] then
-                        local readable = true
-                        local args = {...}
-                        for _, b in ipairs(args) do
-                            if b < 32 and b ~= 9 and b ~= 10 then
-                                readable = false; break
-                            end
-                        end
-                        if readable then
-                            _dumped[result] = true
-                            table.insert(_dump_log, result)
-                        end
-                    end
-                    return result
-                end
-
-                local _orig_concat = table.concat
-                table.concat = function(t, sep, ...)
-                    local result = _orig_concat(t, sep, ...)
-                    if type(result) == "string" and #result > 3 and not _dumped[result] then
-                        local readable = true
-                        for i = 1, #result do
-                            local b = result:byte(i)
-                            if b < 32 and b ~= 9 and b ~= 10 then
-                                readable = false; break
-                            end
-                        end
-                        if readable then
-                            _dumped[result] = true
-                            table.insert(_dump_log, result)
-                        end
-                    end
-                    return result
-                end
-
-                -- Блокируем опасные функции
-                os.execute  = function() end
-                io.open     = function() end
-                io.write    = function() end
-                print       = function() end
-                require     = function() end
-                loadfile    = function() end
-                dofile      = function() end
-            """)
-
-            # Запускаем обфусцированный скрипт
-            try:
-                lua_sandbox.execute(src)
-            except Exception:
-                pass  # скрипт может крашнуться — нам важны перехваченные строки
-
-            # Собираем дамп
-            log = lua_sandbox.globals()._dump_log
-            if log:
-                for i in range(1, 10000):
-                    try:
-                        v = log[i]
-                        if v:
-                            s = str(v).strip()
-                            if s and len(s) > 2:
-                                dump_log.append(s)
-                    except:
-                        break
-
-        except Exception as e:
-            dump_log = [f"[sandbox error] {str(e)}"]
+        protections = [name for pat, name in checks if pat in src]
 
         return {
             "status":      "ok",
-            "detected":    str(detected),
+            "detected":    detected,
+            "confidence":  confidence,
             "cleaned":     cleaned,
-            "passes":      passes_list,
+            "passes":      passes,
             "protections": protections,
-            "dump":        dump_log,
+            "hook":        BYPASS_CODE + "\n" + HOOK_CODE,
         }
 
     except Exception as e:
         return {"status": "error", "msg": str(e)}
 
+# ─── HELPERS ──────────────────────────────────────────────────────────────────
 
-async def send_file(message, content: str, filename: str, label: str = ""):
+async def send_result(message: discord.Message, content: str,
+                      filename: str, label: str = ""):
     if not content or not content.strip():
         return
     if label:
-        await message.channel.send(f"**{label}**")
+        await message.channel.send(label)
     if len(content) <= 1900:
         await message.channel.send(f"```lua\n{content[:1900]}\n```")
     else:
@@ -160,85 +196,21 @@ async def send_file(message, content: str, filename: str, label: str = ""):
             file=discord.File(io.BytesIO(content.encode()), filename=filename)
         )
 
+def score_bar(score: int) -> str:
+    filled = min(score // 2, 10)
+    return "█" * filled + "░" * (10 - filled)
+
+# ─── EVENTS ───────────────────────────────────────────────────────────────────
 
 @client.event
 async def on_ready():
-    print(f"bot started: {client.user}")
-
+    await client.change_presence(
+        activity=discord.Activity(
+            type=discord.ActivityType.watching,
+            name=f".l — decompiler v{VERSION}"
+        )
+    )
+    print(f"[AquaDecompiler] Online — {client.user} — v{VERSION}")
 
 @client.event
 async def on_message(message: discord.Message):
-    if message.author.bot:
-        return
-    if not message.content.startswith(".l"):
-        return
-
-    raw_code: bytes | None = None
-    source_name = "input.lua"
-
-    if message.attachments:
-        for att in message.attachments:
-            if att.filename.endswith((".lua", ".txt")):
-                raw_code    = await att.read()
-                source_name = att.filename
-                break
-
-    if raw_code is None:
-        url = message.content[2:].strip()
-        if url.startswith("http"):
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as r:
-                    if r.status == 200:
-                        raw_code = await r.read()
-                    else:
-                        await message.reply(f"error: HTTP {r.status}")
-                        return
-
-    if raw_code is None:
-        await message.reply("send `.lua` or txt b4  `.l`")
-        return
-
-    if len(raw_code) > 200_000:
-        await message.reply("File biged 200 kb")
-        return
-
-    async with message.channel.typing():
-        res = run_deobf(raw_code)
-
-    if res["status"] == "unsupported":
-        await message.reply(
-            f"❌ **This obfuscator NOT finished or not added**, please wait sometimes.\n"
-            f"obfuscator: `{res.get('obf', 'неизвестен')}`\n"
-            f"supported: {', '.join(KNOWN)}"
-        )
-        return
-
-    if res["status"] == "error":
-        await message.reply(f"⚠️ Error:\n```\n{res.get('msg', 'неизвестно')[:1500]}\n```")
-        return
-
-    detected = res.get("detected", "bot not detect")
-    header   = f"✅ **{detected}** detected\n"
-    if res.get("passes"):
-        header += f"🔧 DCE: {', '.join(res['passes'])}\n"
-    if res.get("protections"):
-        header += f"🛡️ Защиты: {', '.join(res['protections'])}\n"
-
-    dump = res.get("dump", [])
-    if dump:
-        header += f"🎯 Перехвачено строк: {len(dump)}\n"
-
-    await message.reply(header)
-
-    # Дамп строк
-    if dump:
-        dump_text = "\n".join(f"[{i+1}] {s}" for i, s in enumerate(dump))
-        await send_file(message, dump_text, "dump_" + source_name, "🔑 Дамп перехваченных строк:")
-
-    # Очищенный код
-    cleaned = res.get("cleaned", "")
-    if cleaned:
-        await send_file(message, cleaned, "deobf_" + source_name, "📄 Очищенный код (DCE):")
-
-
-client.run(os.environ["DISCORD_TOKEN"])
