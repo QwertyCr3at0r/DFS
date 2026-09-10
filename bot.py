@@ -36,11 +36,11 @@ end
 
 def detect_obfuscator(src: str) -> tuple[str | None, int]:
     wd = 0
-    if 'wearedevs.net'                           in src: wd += 3
-    if 'local S={'                               in src: wd += 1
-    if 'for y,Z in ipairs'                       in src: wd += 2
-    if 'while Z do' in src and 'if Z<' in src:          wd += 2
-    if 'string.char' in src and 'math.floor' in src:    wd += 1
+    if 'wearedevs.net'                              in src: wd += 3
+    if 'local S={'                                  in src: wd += 1
+    if 'for y,Z in ipairs'                          in src: wd += 2
+    if 'while Z do' in src and 'if Z<' in src:             wd += 2
+    if 'string.char' in src and 'math.floor' in src:       wd += 1
     if wd >= 3:
         return "WeAreDevs Obfuscator", wd
     return None, 0
@@ -109,12 +109,9 @@ async def send_result(message: discord.Message, content: str,
         return
     if label:
         await message.channel.send(label)
-    if len(content) <= 1900:
-        await message.channel.send(f"```lua\n{content[:1900]}\n```")
-    else:
-        await message.channel.send(
-            file=discord.File(io.BytesIO(content.encode()), filename=filename)
-        )
+    await message.channel.send(
+        file=discord.File(io.BytesIO(content.encode()), filename=filename)
+    )
 
 
 def score_bar(score: int) -> str:
