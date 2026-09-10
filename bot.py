@@ -8,7 +8,7 @@ intents = discord.Intents.default()
 intents.message_content = True
 client = discord.Client(intents=intents)
 
-KNOWN    = ["WeAreDevs Obfuscator", "Luraph", "IronBrew2", "Prometheus", "Moonsec"]
+KNOWN    = ["WeAreDevs"]
 VERSION  = "2.0.0"
 PREFIX   = ".l"
 
